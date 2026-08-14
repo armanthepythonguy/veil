@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+
+# Local runtime artefacts - these can contain fingerprints of your own traffic.
+veil_events.jsonl
+events.jsonl
+received.log
+.veil/
+*.veil-backup-*
