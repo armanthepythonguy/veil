@@ -37,8 +37,46 @@ class ServiceResult:
     detail: str = ""
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+def _run(cmd: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Return a synthetic failure so callers surface it as a ServiceResult
+        # instead of hanging the CLI forever.
+        result = subprocess.CompletedProcess(cmd, returncode=124, stdout="", stderr=f"timed out after {timeout}s: {exc}")
+        return result
+
+
+def _validate_host_port(host: str, port: int) -> None:
+    """Validate `host`/`port` before interpolating into plist/unit XML.
+
+    `host` comes from `config.host()` or CLI `--host`; a crafted value like
+    ``\"; rm -rf /`` or ``<string>evil`` would break the generated XML/unit.
+    We keep this strict: loopback, IP, or hostname with alnum, dots, dashes.
+    """
+    import re
+
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"invalid port {port!r}: must be 1-65535")
+    # Host must be non-empty and contain only hostname-safe chars.
+    # Allows `127.0.0.1`, `::1`, `0.0.0.0`, `localhost`, `veil.internal`.
+    if not host or len(host) > 253:
+        raise ValueError(f"invalid host {host!r}: empty or too long")
+    # Reject characters that would break XML or shell: < > & \" ' ; | ` $ ( ) \\ etc.
+    if re.search(r"[<>&\"'`;|$`()\\\\]", host):
+        raise ValueError(f"invalid host {host!r}: contains shell/XML metacharacters")
+    # Basic shape check: letters, digits, dot, dash, colon (for ::), brackets for IPv6
+    if not re.fullmatch(r"[A-Za-z0-9._:\[\]\-]+", host):
+        raise ValueError(f"invalid host {host!r}: unexpected characters")
+    # No whitespace at all
+    if re.search(r"\s", host):
+        raise ValueError(f"invalid host {host!r}: must not contain whitespace")
+
+
+def _xml_escape(s: str) -> str:
+    import xml.sax.saxutils as su
+
+    return su.escape(s, entities={'"': "&quot;", "'": "&apos;"})
 
 
 def current_backend() -> str:
@@ -74,8 +112,9 @@ class LaunchdService:
         self.log_path = config.VEIL_HOME / "service.log"
 
     def _plist(self, host: str, port: int) -> str:
+        _validate_host_port(host, port)
         args = "\n".join(
-            f"        <string>{a}</string>"
+            f"        <string>{_xml_escape(a)}</string>"
             for a in (_python_for_exec(), "-m", "veil", "start", "--host", host, "--port", str(port))
         )
         return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -96,9 +135,9 @@ class LaunchdService:
         <false/>
     </dict>
     <key>StandardOutPath</key>
-    <string>{self.log_path}</string>
+    <string>{_xml_escape(str(self.log_path))}</string>
     <key>StandardErrorPath</key>
-    <string>{self.log_path}</string>
+    <string>{_xml_escape(str(self.log_path))}</string>
     <key>ProcessType</key>
     <string>Background</string>
 </dict>
@@ -152,6 +191,7 @@ class SystemdService:
         self.unit_path = Path.home() / ".config" / "systemd" / "user" / UNIT_NAME
 
     def _unit(self, host: str, port: int) -> str:
+        _validate_host_port(host, port)
         exec_line = " ".join((_python_for_exec(), "-m", "veil", "start", "--host", host, "--port", str(port)))
         return f"""[Unit]
 Description=Veil redaction proxy
@@ -207,6 +247,7 @@ class TaskSchedulerService:
     backend = "taskscheduler"
 
     def install(self, host: str, port: int) -> ServiceResult:
+        _validate_host_port(host, port)
         command = f'"{_python_for_exec()}" -m veil start --host {host} --port {port}'
         r = _run([
             "schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED",

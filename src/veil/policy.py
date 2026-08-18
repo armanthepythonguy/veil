@@ -89,10 +89,39 @@ class Policy:
         }
 
 
+_MAX_ALLOW_REGEX_LEN = 200
+# Heuristic for catastrophic backtracking: two quantifiers in a row inside
+# nested groups, e.g. `(a+)+`, `(.*)*`, `(a*)+`. Python's `re` has no
+# timeout, so a malicious config entry could DoS the proxy on every
+# `is_allowed` check (hot path). This is intentionally conservative.
+_REDOS_SUSPECT = re.compile(r"\([^)]*[\+\*][^)]*\)[\+\*]")
+
+
 def _compile_allow(entry: str) -> re.Pattern:
-    """An allowlist entry is a literal unless wrapped in slashes: ``/regex/``."""
+    """An allowlist entry is a literal unless wrapped in slashes: ``/regex/``.
+
+    User-supplied regexes are on the hot path (`Policy.is_allowed` is called
+    for every finding). Python's `re` engine has no built-in timeout, so a
+    ReDoS pattern like ``/(a+)+b/`` would hang the proxy. We guard with a
+    length cap and a cheap heuristic for nested quantifiers; if you need a
+    more complex pattern, keep it short and avoid ``(x+)+`` nesting.
+    """
     if len(entry) > 2 and entry.startswith("/") and entry.endswith("/"):
-        return re.compile(entry[1:-1])
+        raw = entry[1:-1]
+        if len(raw) > _MAX_ALLOW_REGEX_LEN:
+            raise ValueError(
+                f"allowlist regex too long (> {_MAX_ALLOW_REGEX_LEN} chars): {entry!r} — "
+                "shorten it or use a literal; long regexes risk ReDoS (Python re has no timeout)"
+            )
+        if _REDOS_SUSPECT.search(raw):
+            raise ValueError(
+                f"allowlist regex looks like a ReDoS risk (nested quantifier): {entry!r} — "
+                "avoid patterns like `(a+)+` / `(.*)*`; rewrite without nesting"
+            )
+        try:
+            return re.compile(raw)
+        except re.error as exc:
+            raise ValueError(f"invalid allowlist regex {entry!r}: {exc}") from exc
     return re.compile(re.escape(entry))
 
 

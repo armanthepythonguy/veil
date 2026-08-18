@@ -212,5 +212,41 @@ def us_ssn(value: str) -> bool:
     return group != "00" and serial != "0000"
 
 
+def us_itin(value: str) -> bool:
+    """US ITIN: 9xx-xx-xxxx, distinct from SSN. Validates group ranges and
+    excludes degenerate serials. Regex already gates the middle-group ranges;
+    this adds area/zero checks."""
+    d = "".join(str(x) for x in _digits(value))
+    if len(d) != 9:
+        return False
+    area, group, serial = d[:3], d[3:5], d[5:]
+    if not (900 <= int(area) <= 999):
+        return False
+    if group == "00" or serial == "0000":
+        return False
+    g = int(group)
+    # Allowed ITIN group numbers: 50-65, 70-88, 90-92, 94-99 (per IRS; 93 and 89 excluded)
+    if not ((50 <= g <= 65) or (70 <= g <= 88) or (90 <= g <= 92) or (94 <= g <= 99)):
+        return False
+    return True
+
+
+def us_ein(value: str) -> bool:
+    """US EIN: 2 digits + dash + 7 digits. Checks prefix validity."""
+    d = "".join(str(x) for x in _digits(value))
+    if len(d) != 9:
+        return False
+    prefix = d[:2]
+    if prefix == "00":
+        return False
+    # IRS CAMPUS prefixes that are never issued (per IRS EIN prefix list)
+    invalid_prefixes = {"07", "08", "09", "17", "18", "19", "28", "29", "49", "69", "70", "78", "79", "89"}
+    if prefix in invalid_prefixes:
+        return False
+    if d[2:] == "0000000":
+        return False
+    return True
+
+
 def always(_value: str) -> bool:
     return True

@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: veil
+  labels:
+    app: veil
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: veil
+  template:
+    metadata:
+      labels:
+        app: veil
+    spec:
+      containers:
+        - name: veil
+          image: ghcr.io/armanaurobindo/veil:latest
+          ports:
+            - containerPort: 8788
+              name: http
+          env:
+            - name: VEIL_SHARED
+              value: "1"
+            - name: VEIL_BEHIND_PROXY
+              value: "1"
+          envFrom:
+            - configMapRef:
+                name: veil-config
+            - secretRef:
+                name: veil-secrets
+          readinessProbe:
+            httpGet:
+              path: /veil/health
+              port: 8788
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /veil/health
+              port: 8788
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

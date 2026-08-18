@@ -28,7 +28,9 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,9 +49,30 @@ class Result:
 def _backup(path: Path) -> Path | None:
     if not path.exists():
         return None
-    dest = path.with_suffix(path.suffix + f".veil-backup-{time.strftime('%Y%m%d%H%M%S')}")
+    # Use second + microseconds + short uuid to avoid collisions if two
+    # concurrent `veil setup` runs back up the same file within the same second.
+    suffix = f".veil-backup-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    dest = path.with_suffix(path.suffix + suffix)
     shutil.copy2(path, dest)
     return dest
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write `content` atomically: write to a temp file in the same directory then `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        # If replace failed, clean up the temp file.
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _read_json(path: Path) -> dict:
@@ -62,8 +85,7 @@ def _read_json(path: Path) -> dict:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n")
 
 
 # =============================================================================
@@ -171,8 +193,7 @@ class Codex:
         backup = _backup(path)
         cleaned = self._strip(existing)
         body = (cleaned.rstrip() + "\n\n" if cleaned.strip() else "") + block
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
+        _atomic_write_text(path, body)
         return Result(self.label, path, True,
                       f"[model_providers.veil] base_url -> {base_url} (wire_api = responses)", backup)
 
@@ -185,7 +206,7 @@ class Codex:
         if cleaned == existing:
             return Result(self.label, path, False, "not configured")
         backup = _backup(path)
-        path.write_text(cleaned.strip() + "\n" if cleaned.strip() else "")
+        _atomic_write_text(path, cleaned.strip() + "\n" if cleaned.strip() else "")
         return Result(self.label, path, True, "removed [model_providers.veil]", backup)
 
     @staticmethod

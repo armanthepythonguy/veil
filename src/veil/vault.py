@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import threading
@@ -39,6 +40,109 @@ def _new_key() -> bytes:
     return os.urandom(32)
 
 
+def _derive_key(master: bytes, principal_id: str) -> bytes:
+    """HKDF-like derivation: HMAC-SHA256(master, principal_id) . Stable across restarts if master is persisted."""
+    return hmac.new(master, principal_id.encode("utf-8"), hashlib.sha256).digest()
+
+
+class TenantTokenStores:
+    """Per-principal partitioned vault.
+
+    Each principal gets its own TokenStore with a distinct HMAC key derived
+    from the master key, so tokens minted for Alice never resolve for Bob.
+    Supports pluggable backends: memory (default), redis, stateless (Phase 2).
+    """
+
+    def __init__(
+        self,
+        master_key: bytes | None = None,
+        max_per_tenant: int = 20_000,
+        ttl_seconds: float = 0.0,
+        max_tenants: int = 500,
+    ) -> None:
+        self.master = master_key or _new_key()
+        self._max_per_tenant = max_per_tenant
+        self._ttl = ttl_seconds
+        self._max_tenants = max_tenants
+        self._stores: dict[str, object] = {}
+        self._lock = threading.RLock()
+
+    def for_principal(self, principal_id: str):
+        with self._lock:
+            existing = self._stores.get(principal_id)
+            if existing is not None:
+                return existing
+            if len(self._stores) >= self._max_tenants:
+                oldest = next(iter(self._stores))
+                self._stores.pop(oldest)
+            key = _derive_key(self.master, principal_id)
+            # select backend per VEIL_STORE
+            try:
+                from . import config as _config
+
+                backend = _config.store_backend()
+            except Exception:
+                backend = "memory"
+            if backend == "redis":
+                try:
+                    from .store.redis import RedisTokenStore
+
+                    url = None
+                    try:
+                        url = _config.redis_url()
+                    except Exception:
+                        url = None
+                    store = RedisTokenStore(
+                        redis_url=url,
+                        tenant=principal_id,
+                        key=key,
+                        max_entries=self._max_per_tenant,
+                        ttl_seconds=self._ttl,
+                    )
+                except Exception:
+                    store = TokenStore(key=key, max_entries=self._max_per_tenant, ttl_seconds=self._ttl)
+            elif backend == "stateless":
+                try:
+                    from .store.stateless import StatelessStore
+
+                    store = StatelessStore(master_key=key, max_entries=self._max_per_tenant, ttl_seconds=self._ttl)
+                except Exception as exc:
+                    # Falling back to the in-memory store is safe - it never
+                    # puts plaintext in a token either way - but it silently
+                    # gives up the property (any replica can decrypt) that
+                    # VEIL_STORE=stateless was turned on for. That's a
+                    # deploy-time misconfiguration (usually a missing
+                    # `cryptography` install), not routine degradation, so it
+                    # must show up in the logs rather than just working
+                    # differently than requested with no trace.
+                    logging.getLogger("veil.proxy").warning(
+                        "VEIL_STORE=stateless unavailable (%s); falling back to "
+                        "single-process in-memory tokens for principal %r. "
+                        "Multi-replica deployments will see token resolution "
+                        "fail across replicas until this is fixed.",
+                        exc, principal_id,
+                    )
+                    store = TokenStore(key=key, max_entries=self._max_per_tenant, ttl_seconds=self._ttl)
+            else:
+                store = TokenStore(key=key, max_entries=self._max_per_tenant, ttl_seconds=self._ttl)
+            self._stores[principal_id] = store
+            return store
+
+    def clear(self) -> None:
+        with self._lock:
+            for s in self._stores.values():
+                s.clear()
+            self._stores.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return sum(len(s) for s in self._stores.values())
+
+    def tenant_count(self) -> int:
+        with self._lock:
+            return len(self._stores)
+
+
 class TokenStore:
     """Bounded, thread-safe, in-memory bidirectional map.
 
@@ -53,6 +157,7 @@ class TokenStore:
         self._lock = threading.RLock()
         self._by_token: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._by_value: dict[tuple[str, str], str] = {}
+        self._token_to_key: dict[str, tuple[str, str]] = {}
 
     # --- token derivation ---
     def _digest(self, ptype: str, value: str) -> str:
@@ -69,6 +174,7 @@ class TokenStore:
             token = f"[[{prefix}_{ptype.upper()}_{self._digest(ptype, value)}]]"
             self._by_token[token] = (value, time.time())
             self._by_value[key] = token
+            self._token_to_key[token] = key
             self._evict()
             return token
 
@@ -92,17 +198,22 @@ class TokenStore:
     def _forget(self, token: str) -> None:
         entry = self._by_token.pop(token, None)
         if entry is not None:
-            self._by_value = {k: v for k, v in self._by_value.items() if v != token}
+            key = self._token_to_key.pop(token, None)
+            if key is not None:
+                self._by_value.pop(key, None)
 
     def _evict(self) -> None:
         while len(self._by_token) > self._max:
             token, _ = self._by_token.popitem(last=False)
-            self._by_value = {k: v for k, v in self._by_value.items() if v != token}
+            key = self._token_to_key.pop(token, None)
+            if key is not None:
+                self._by_value.pop(key, None)
 
     def clear(self) -> None:
         with self._lock:
             self._by_token.clear()
             self._by_value.clear()
+            self._token_to_key.clear()
 
     def __len__(self) -> int:
         return len(self._by_token)

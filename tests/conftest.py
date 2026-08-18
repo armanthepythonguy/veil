@@ -46,12 +46,50 @@ VALID_SSN = "536-90-4213"
 @pytest.fixture(autouse=True)
 def clean_state():
     """Every test starts with default policy, empty vault, zeroed counters."""
+    # clean env that may have been set by previous enterprise tests
+    for k in list(os.environ.keys()):
+        if k.startswith("VEIL_API_KEYS") or k.startswith("VEIL_SERVER") or k.startswith("VEIL_REMOTE") or k.startswith("VEIL_AUTH") or k in ("VEIL_MASTER_KEY", "VEIL_ADMIN_TOKEN", "VEIL_POLICY_FILE", "VEIL_SHARED", "VEIL_RATE_LIMIT_RPS", "VEIL_RATE_LIMIT_BURST", "VEIL_MAX_CONCURRENT", "VEIL_MAX_BODY_BYTES", "VEIL_STORE", "VEIL_REDIS_URL", "VEIL_TLS_CERT", "VEIL_TLS_KEY", "VEIL_BEHIND_PROXY", "VEIL_LOG_FORMAT"):
+            os.environ.pop(k, None)
+    # reset config/auth/rate limiter state
+    try:
+        import importlib
+
+        from veil import auth as _auth
+        from veil import config as _config
+        from veil import ratelimit as _rl
+
+        importlib.reload(_config)
+        _auth._reset_store()
+        _auth.reload_store()
+        _rl._limiter = None
+        _rl._semaphore = None
+        try:
+            from veil.metrics import get_metrics
+
+            m = get_metrics()
+            m.requests_total = 0
+            m.blocked_total = 0
+            m.tokens_restored_total = 0
+            m.request_duration.clear()
+            m.findings_total.clear()
+        except Exception:
+            pass
+    except Exception:
+        pass
     app_module.reload_policy(Policy())
-    app_module.store.clear()
+    # clear all tenant stores, not just local alias
+    try:
+        app_module.tenant_stores.clear()
+    except Exception:
+        app_module.store.clear()
     app_module.audit.reset()
     app_module.audit.log_path = None
     yield
     app_module.store.clear()
+    try:
+        app_module.tenant_stores.clear()
+    except Exception:
+        pass
 
 
 @pytest.fixture

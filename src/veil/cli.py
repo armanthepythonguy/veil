@@ -57,11 +57,36 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 
 def _root(args) -> str:
-    host = args.host or config.host()
-    port = args.port or config.port()
-    # Clients on the same machine reach loopback regardless of bind address.
+    # Remote server URL takes precedence (Phase 4)
+    remote = getattr(args, "remote", None)
+    if not remote:
+        remote = os.environ.get("VEIL_SERVER_URL") or os.environ.get("VEIL_REMOTE_URL")
+    if not remote:
+        try:
+            from .credentials import get_server_url
+
+            remote = get_server_url()
+        except Exception:
+            remote = None
+    if remote:
+        return remote.rstrip("/")
+    host = getattr(args, "host", None) or config.host()
+    port = getattr(args, "port", None) or config.port()
     reachable = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     return f"http://{reachable}:{port}"
+
+
+def _remote_token(args) -> str | None:
+    tok = getattr(args, "token", None)
+    if tok:
+        return tok.strip()
+    tf = getattr(args, "token_file", None)
+    if tf:
+        try:
+            return Path(tf).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+    return os.environ.get("VEIL_AUTH_TOKEN")
 
 
 # =============================================================================
@@ -80,20 +105,33 @@ def cmd_start(args) -> int:
     policy = app_module.reload_policy()
     host = args.host or config.host()
     port = args.port or config.port()
+    tls = config.tls_config()
+    behind = config.behind_proxy()
 
+    scheme = "https" if tls else "http"
     print(bold("veil") + dim(f"  {app_module.__version__}"))
-    print(f"  listening   {cyan(f'http://{host}:{port}')}")
-    print(f"  dashboard   {cyan(f'http://{host}:{port}/veil/')}")
+    print(f"  listening   {cyan(f'{scheme}://{host}:{port}')}")
+    print(f"  dashboard   {cyan(f'{scheme}://{host}:{port}/veil/')}")
     print(f"  mode        {policy.mode}   {dim(f'({len(policy.rules)} detectors active)')}")
-    forced = app_module._FORCED_UPSTREAM
+    forced = app_module._get_forced_upstream()
     if forced:
         print(f"  upstream    {forced} {dim('(pinned by VEIL_UPSTREAM)')}")
     else:
         print(f"  upstream    {dim('routed per request: anthropic | openai | google | openrouter')}")
     log = config.log_path()
     print(f"  audit log   {log if log else dim('disabled')}")
+    if tls:
+        print(f"  tls         {cyan(tls['cert'])}")
+    elif host not in ("127.0.0.1", "localhost", "::1") and not behind:
+        print(yellow("  warning: bound to non-loopback without TLS and not behind proxy (VEIL_BEHIND_PROXY=1)"))
+    if behind:
+        print(f"  proxy       {dim('behind TLS-terminating proxy (X-Forwarded-Proto trusted)')}")
     print()
-    uvicorn.run(app_module.app, host=host, port=port, log_level=args.log_level, access_log=False)
+    kwargs = {"host": host, "port": port, "log_level": args.log_level, "access_log": False}
+    if tls:
+        kwargs["ssl_certfile"] = tls["cert"]
+        kwargs["ssl_keyfile"] = tls["key"]
+    uvicorn.run(app_module.app, **kwargs)
     return 0
 
 
@@ -110,6 +148,26 @@ def _targets(names: list[str]) -> list[str]:
 
 
 def cmd_setup(args) -> int:
+    # Phase 4 remote handling
+    remote = getattr(args, "remote", None)
+    token = _remote_token(args)
+    team = getattr(args, "team", None)
+    insecure = getattr(args, "insecure", False)
+    if remote:
+        if not insecure and not remote.startswith("https://") and not remote.startswith("http://"):
+            print(red(f"remote URL must be https:// (or use --insecure for http): {remote}"))
+            return 1
+        if not insecure and remote.startswith("http://"):
+            print(yellow("warning: remote URL is http, not https — use --insecure to allow"))
+        if token:
+            try:
+                from .credentials import save_credentials
+
+                save_credentials(remote, token, team=team)
+                print(dim(f"saved credentials to ~/.veil/credentials.toml ({remote})"))
+            except Exception as exc:
+                print(red(f"failed to save credentials: {exc}"))
+                return 1
     root = _root(args)
     config.ensure_config()
     print(bold("Wiring tools to Veil"), dim(f"({root})"), "\n")
@@ -470,6 +528,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(s)
     s.add_argument("tools", nargs="*", help=f"{', '.join(TOOLS)}, or all (default)")
     s.add_argument("--only-installed", action="store_true", help="skip tools not found on this machine")
+    s.add_argument("--remote", help="remote Veil server URL (https://veil.internal:8443)")
+    s.add_argument("--token", help="Veil auth bearer token (veil_...)")
+    s.add_argument("--token-file", help="file containing Veil auth token")
+    s.add_argument("--team", help="team slug for audit attribution")
+    s.add_argument("--insecure", action="store_true", help="allow http remote (dev only)")
     s.set_defaults(func=cmd_setup)
 
     s = sub.add_parser("unlink", help="remove Veil from tool configs")

@@ -1,0 +1,43 @@
+version: "3.8"
+services:
+  veil:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8788:8788"
+    environment:
+      VEIL_SHARED: "1"
+      VEIL_API_KEYS_FILE: /run/secrets/veil_keys
+      VEIL_MASTER_KEY_FILE: /run/secrets/veil_master
+      VEIL_REDIS_URL: redis://redis:6379/0
+      VEIL_STORE: redis
+      VEIL_HOST: 0.0.0.0
+    secrets:
+      - veil_keys
+      - veil_master
+    depends_on:
+      - redis
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "8443:443"
+    volumes:
+      - ./nginx/veil.conf.example:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - veil
+    restart: unless-stopped
+secrets:
+  veil_keys:
+    file: ../secrets/veil_keys
+  veil_master:
+    file: ../secrets/veil_master.key
+volumes:
+  redis_data:

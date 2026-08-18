@@ -27,6 +27,7 @@ STRIP_REQUEST_HEADERS = frozenset({
     "transfer-encoding", "upgrade", "proxy-authorization", "proxy-connection",
     "te", "trailer", "expect",
 })
+
 STRIP_RESPONSE_HEADERS = frozenset({
     "content-length", "content-encoding", "transfer-encoding", "connection",
     "keep-alive",
@@ -94,6 +95,16 @@ def resolve(path: str, headers, query: str = "", forced: str | None = None) -> R
     the single-upstream setup from the 0.x releases working unchanged.
     """
     path = "/" + path.lstrip("/")
+    # M4: reject path traversal attempts
+    # Check for literal ".." segments or encoded variants
+    lower = path.lower()
+    if ".." in path or "%2e%2e" in lower or "%252e" in lower:
+        # Allow only if not a path segment
+        segments = path.split("/")
+        if ".." in segments or any("%2e%2e" in s.lower() for s in segments):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid path")
 
     provider: Provider | None = None
     base: str | None = None

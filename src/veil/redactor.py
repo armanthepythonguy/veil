@@ -20,6 +20,8 @@ Fail-open on coverage is how prompts leak; fail-closed is the default here.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from typing import Any
 
@@ -47,7 +49,26 @@ SKIP_TOP_LEVEL_SUBTREES = frozenset({
     "prediction", "stream_options", "include", "truncation",
 })
 
+# Heuristic for base64-encoded image/data blobs (e.g. ``source.data`` in
+# Anthropic image blocks). Scanning a multi-megabyte base64 string with 85
+# regexes is pure overhead and cannot contain a detector match (base64 alphabet
+# collapses entropy), so we skip it. Threshold 2048 is deliberate: below that
+# a string could still be a long secret/credential; above that it is almost
+# certainly binary data. Tradeoff: a 2048+ char hex hash that happens to look
+# like base64 will be skipped (false negative, rare), while a 2047-char image
+# will be scanned (overhead, rare). See `test_base64_image_blobs_are_skipped`.
 _BASE64_BLOB = re.compile(r"^[A-Za-z0-9+/\r\n]{2048,}={0,2}$")
+
+# Kubeconfig fields are base64 *by spec* - and client-key-data is a base64-
+# encoded PEM private key. That's invisible to every other detector in this
+# file: the literal string "-----BEGIN RSA PRIVATE KEY-----" a rule can match  # veil:allow
+# becomes unrecognizable base64 gibberish once encoded. Not skipping the field
+# (the length/shape check above) is necessary but not sufficient - nothing
+# else here can see through the encoding, so a pasted kubeconfig's private key
+# would otherwise reach the model completely unredacted. These three fields
+# get base64-decoded and checked for a PEM marker before anything else runs.
+_K8S_CERT_KEYS = frozenset({"client-certificate-data", "client-key-data", "certificate-authority-data"})
+_PEM_MARKER = b"-----BEGIN"
 
 
 def _hint(value: str) -> str:
@@ -57,7 +78,18 @@ def _hint(value: str) -> str:
     return f"{value[:2]}…{value[-2:]} (len {len(value)})"
 
 
-def _is_binary_blob(s: str) -> bool:
+def _decodes_to_pem(value: str) -> bool:
+    """True if base64-decoding ``value`` reveals a PEM block. Malformed or
+    non-base64 input just fails to decode - never raises."""
+    try:
+        return _PEM_MARKER in base64.b64decode(value, validate=False)
+    except (binascii.Error, ValueError):
+        return False
+
+
+def _is_binary_blob(s: str, path: tuple[str, ...] | None = None) -> bool:
+    if path and path[-1] in _K8S_CERT_KEYS:
+        return False
     return len(s) >= 2048 and bool(_BASE64_BLOB.match(s))
 
 
@@ -71,6 +103,13 @@ class Redactor:
 
     # --- text ---------------------------------------------------------------
     def scan_text(self, text: str) -> list[Finding]:
+        # Guard against absurdly large strings (e.g. a pasted 5 MB file) that
+        # would stall the request hot path running 85 regexes. `max_string_scan`
+        # (default 2_000_000 chars, ~2 MB) deliberately trades a false-negative
+        # on truly gigantic prompt fields for bounded latency; a future reader
+        # who lowers this makes scans faster but risks missing a secret in a
+        # huge blob, while raising it covers larger pastes at CPU cost.
+        # This is not a security boundary — the rest of the body is still scanned.
         if not text or len(text) > self.policy.max_string_scan:
             return []
         findings = find_all(text, rules=self.policy.rules)
@@ -129,6 +168,17 @@ class Redactor:
             "path": path,
         }
 
+    @staticmethod
+    def _pem_event(path: tuple[str, ...]) -> dict:
+        return {
+            "type": "kubernetes_pem_key",
+            "category": "secret",
+            "severity": "critical",
+            "label": "Kubernetes client key/certificate (base64 PEM)",
+            "hint": "***",  # the value only exists after decoding; never derive a hint from it
+            "path": ".".join(path),
+        }
+
     # --- bodies -------------------------------------------------------------
     def scan_body(self, body: Any) -> list[dict]:
         """Detect without modifying (``alert`` mode and the ``veil scan`` CLI)."""
@@ -136,7 +186,9 @@ class Redactor:
 
         def visit(node: Any, path: tuple[str, ...]) -> None:
             if isinstance(node, str):
-                if not _is_binary_blob(node):
+                if path and path[-1] in _K8S_CERT_KEYS and _decodes_to_pem(node):
+                    events.append(self._pem_event(path))
+                elif not _is_binary_blob(node, path):
                     for f in self.scan_text(node):
                         events.append(self._event(f, ".".join(path)))
             elif isinstance(node, dict):
@@ -156,7 +208,14 @@ class Redactor:
 
         def visit(node: Any, path: tuple[str, ...]) -> Any:
             if isinstance(node, str):
-                if _is_binary_blob(node):
+                if path and path[-1] in _K8S_CERT_KEYS and _decodes_to_pem(node):
+                    # Whole-field redaction, not a substring replace: the
+                    # secret is only visible after decoding, so there is no
+                    # meaningful byte offset within the base64 text to splice
+                    # a placeholder into. One-way, like every other secret.
+                    events.append(self._pem_event(path))
+                    return "[[REDACTED_KUBERNETES_KEY]]"
+                if _is_binary_blob(node, path):
                     return node
                 return self.redact_text(node, vault, events, ".".join(path))
             if isinstance(node, dict):

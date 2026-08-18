@@ -100,7 +100,7 @@ SECRET_RULES: list[Rule] = [
     Rule("aws_access_key", "secret", _r(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
          "AWS access key id", "critical", tags=("cloud",)),
     Rule("aws_secret_key", "secret",
-         _r(r"(?i)aws[_\-]?(?:secret|sec)[_\-]?(?:access[_\-]?)?key[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40})"),
+         _r(r"(?i)(?:aws[_\-]?(?:secret|sec)[_\-]?(?:access[_\-]?)?key|secret[_\-]?access[_\-]?key)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40})"),
          "AWS secret access key", "critical", group=1, min_entropy=3.5, tags=("cloud",)),
     Rule("aws_session_token", "secret", _r(r"\bFwoG[A-Za-z0-9/+=]{50,}"), "AWS session token", "high", tags=("cloud",)),
     Rule("gcp_service_account", "secret", _r(r"\"type\"\s*:\s*\"service_account\""),
@@ -108,12 +108,12 @@ SECRET_RULES: list[Rule] = [
     Rule("gcp_oauth_client", "secret", _r(r"\b\d+-[a-z0-9_]{32}\.apps\.googleusercontent\.com\b"),
          "Google OAuth client id", "medium", tags=("cloud",)),
     Rule("azure_storage_key", "secret",
-         _r(r"(?i)(?:AccountKey|SharedAccessSignature)\s*=\s*([A-Za-z0-9/+=]{40,})"),
+         _r(r"(?i)(?:AccountKey|SharedAccessSignature|storage[_-]?account[_-]?key|azure[_-]?storage[_-]?key)\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40,})"),
          "Azure storage key", "critical", group=1, min_entropy=3.5, tags=("cloud",)),
     Rule("digitalocean_token", "secret", _r(r"\bdop_v1_[a-f0-9]{64}\b"), "DigitalOcean token", "critical",
          tags=("cloud",)),
     Rule("cloudflare_token", "secret",
-         _r(r"(?i)cloudflare[_\-]?(?:api[_\-]?)?token[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-]{40})"),
+         _r(r"(?i)(?:cloudflare[_\-]?(?:api[_\-]?)?token|cf[_-]?api[_-]?token)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_\-]{40})"),
          "Cloudflare API token", "critical", group=1, min_entropy=3.5, tags=("cloud",)),
 
     # --- source control / package registries ---
@@ -154,13 +154,33 @@ SECRET_RULES: list[Rule] = [
     Rule("postman_key", "secret", _r(r"\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b"), "Postman API key", "high"),
     Rule("newrelic_key", "secret", _r(r"\bNR(?:AK|JS|AA|II|IQ)-[A-Za-z0-9]{27}\b"), "New Relic key", "high"),
     Rule("datadog_key", "secret",
-         _r(r"(?i)(?:datadog|dd)[_\-]?(?:api|app)[_\-]?key[\"']?\s*[:=]\s*[\"']?([a-f0-9]{32,40})\b"),
+         _r(r"(?i)(?:(?:datadog|dd)[_\-]?(?:api|app)[_\-]?key|datadog[_\-]?token)[\"']?\s*[:=]\s*[\"']?([a-f0-9]{32,40})\b"),
          "Datadog API key", "high", group=1),
     Rule("sentry_dsn", "secret", _r(r"https://[0-9a-f]{32}@[A-Za-z0-9.\-]+/\d+"), "Sentry DSN", "medium"),
     Rule("databricks_token", "secret", _r(r"\bdapi[0-9a-f]{32}\b"), "Databricks token", "critical"),
     Rule("planetscale_token", "secret", _r(r"\bpscale_(?:tkn|pw|oauth)_[A-Za-z0-9_\-\.]{32,}\b"),
          "PlanetScale token", "critical"),
     Rule("supabase_key", "secret", _r(r"\bsbp_[a-f0-9]{40}\b"), "Supabase service key", "critical"),
+
+    # --- newer AI / cloud / CI vendors (prefix-gated, no entropy fallback) ---
+    Rule("mistral_key", "secret", _r(r"\bsk-mistral-[A-Za-z0-9]{20,}\b"), "Mistral API key", "critical", tags=("ai",)),
+    Rule("together_key", "secret", _r(r"\bsk-together-[A-Za-z0-9]{20,}\b"), "Together AI API key", "critical", tags=("ai",)),
+    Rule("replicate_key", "secret", _r(r"\br8_[A-Za-z0-9]{36,}\b"), "Replicate API token", "critical", tags=("ai",)),
+    Rule("xai_key", "secret", _r(r"\bxai-[A-Za-z0-9]{32,}\b"), "xAI API key", "critical", tags=("ai",)),
+    Rule("vercel_token", "secret", _r(r"\bvercel_[A-Za-z0-9]{20,}\b"), "Vercel token", "critical", tags=("cloud",)),
+    Rule("flyio_token", "secret", _r(r"\bfo1_[A-Za-z0-9]{20,}\b"), "Fly.io API token", "critical", tags=("cloud",)),
+    Rule("netlify_token", "secret", _r(r"\bnfp_[A-Za-z0-9]{20,}\b"), "Netlify personal access token", "critical", tags=("cloud",)),
+    Rule("railway_token", "secret", _r(r"\brailway_[A-Za-z0-9]{20,}\b"), "Railway API token", "critical", tags=("cloud",)),
+    Rule("circleci_token", "secret", _r(r"\bcircleci_[A-Za-z0-9_\-]{20,}\b"), "CircleCI token", "critical", tags=("ci",)),
+    Rule("buildkite_token", "secret", _r(r"\bbkua_[A-Za-z0-9]{30,}\b"), "Buildkite agent token", "critical", tags=("ci",)),
+    Rule("terraform_cloud_token", "secret", _r(r"\b(?:tfc|atlasv1)_[A-Za-z0-9]{20,}\b"), "Terraform Cloud token", "critical", tags=("cloud", "iac")),
+    Rule("pulumi_token", "secret", _r(r"\bpul-[A-Za-z0-9]{30,}\b"), "Pulumi access token", "critical", tags=("cloud", "iac")),
+    Rule("npm_auth_token", "secret",
+         _r(r"//[^:\s]+/:_authToken\s*=\s*([A-Za-z0-9_\-]{20,})"),
+         "npm _authToken", "critical", group=1, tags=("registry",)),
+    Rule("kubernetes_token", "secret",
+         _r(r"(?i)(?:client-certificate-data|client-key-data|kubernetes[_-]?token)\s*[:=]\s*[\"']?([A-Za-z0-9+/=]{40,})"),
+         "Kubernetes client certificate/token", "critical", group=1, min_entropy=3.5, tags=("k8s",)),
 
     # --- key material & transport credentials ---
     Rule("private_key_block", "secret",
@@ -222,8 +242,14 @@ PII_RULES: list[Rule] = [
     Rule("us_ssn", "pii", _r(r"\b\d{3}-\d{2}-\d{4}\b"), "US Social Security number", "critical",
          validator=ck.us_ssn, tags=("gov", "us")),
     Rule("us_itin", "pii", _r(r"\b9\d{2}-(?:5\d|6[0-5]|7\d|8[0-8]|9[0-2]|9[4-9])-\d{4}\b"),
-         "US ITIN", "critical", tags=("gov", "us")),
-    Rule("us_ein", "pii", _r(r"(?i)\bEIN[\s:#]*(\d{2}-\d{7})\b"), "US EIN", "high", group=1, tags=("gov", "us")),
+         "US ITIN", "critical", validator=ck.us_itin, tags=("gov", "us")),
+    Rule("us_ein", "pii", _r(r"(?i)\bEIN[\s:#]*(\d{2}-\d{7})\b"), "US EIN", "high", group=1, validator=ck.us_ein, tags=("gov", "us")),
+    Rule("imei", "pii", _r(r"(?i)\bimei\s*(?:no|number|#)?\s*[:#]?\s*(\d{15})\b"), "IMEI",
+         "high", group=1, validator=ck.imei, tags=("device",)),
+    # No bare (keyword-free) IMEI rule for the same reason: Luhn alone
+    # accepts ~1 in 10 arbitrary 15-digit numbers (timestamps, order refs,
+    # transaction ids), and an IMEI additionally needs a real TAC (device
+    # manufacturer code) to mean anything - a database Veil does not carry.
     Rule("aadhaar", "pii", _r(r"(?<!\d)[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}(?!\d)"),
          "India Aadhaar number", "critical", validator=ck.aadhaar, tags=("gov", "in")),
     Rule("india_pan", "pii", _r(r"\b[A-Z]{5}\d{4}[A-Z]\b"), "India PAN", "high",
@@ -256,6 +282,14 @@ PII_RULES: list[Rule] = [
          validator=ck.iban, tags=("finance",)),
     Rule("aba_routing", "pii", _r(r"(?i)\b(?:routing|aba|rtn)(?:\s*(?:no|number|#))?\s*[:#]?\s*(\d{9})\b"),
          "US bank routing number", "high", group=1, validator=ck.aba_routing, tags=("finance",)),
+    # A "bare" (keyword-free) variant was tried and removed: the ABA check is
+    # only a mod-10 checksum over 9 digits, so ~1 in 10 *random* 9-digit
+    # numbers with a valid leading digit pass it by chance (measured:
+    # tests/test_detectors.py::test_bare_9_digit_numbers_are_not_flagged_as_routing_numbers).
+    # Bare 9-digit numbers are everywhere in real code - sequence ids, zip+4,
+    # truncated hashes - so an unkeyed rule here would cry wolf on ~4% of
+    # arbitrary numeric literals. Same reasoning the bare-UUID case already
+    # uses: shape + a weak checksum is not enough without *some* context.
     Rule("swift_bic", "pii", _r(r"(?i)\b(?:swift|bic)\s*[:#]?\s*([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b"),
          "SWIFT/BIC code", "medium", group=1, tags=("finance",)),
     Rule("btc_address", "pii", _r(r"\b(?:bc1[a-z0-9]{25,62}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"),

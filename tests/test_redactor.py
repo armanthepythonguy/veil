@@ -151,6 +151,47 @@ def test_base64_image_blobs_are_skipped():
     assert events == []
 
 
+def test_kubeconfig_client_key_data_is_redacted():
+    """REGRESSION: client-key-data is a base64-encoded PEM private key by the
+    kubeconfig spec. No regex in this codebase can match a PEM header once
+    it's been base64-encoded - the literal string "-----BEGIN...KEY-----"
+    turns into unrecognizable base64 gibberish. Not skipping the field (the
+    binary-blob length heuristic) is necessary but not sufficient; it has to
+    actually be decoded and checked, or a pasted kubeconfig's private key
+    reaches the model completely unredacted."""
+    import base64
+
+    fake_pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEpAIBAAKCAQEA1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\n"
+        "-----END RSA PRIVATE KEY-----\n"
+    )
+    b64_pem = base64.b64encode(fake_pem.encode()).decode()
+
+    body, _, events = redact({
+        "messages": [{"role": "user", "content": "help me debug this kubeconfig"}],
+        "kubeconfig": {"users": [{"user": {"client-key-data": b64_pem}}]},
+    })
+
+    redacted_value = body["kubeconfig"]["users"][0]["user"]["client-key-data"]
+    assert redacted_value == "[[REDACTED_KUBERNETES_KEY]]"
+    assert b64_pem not in str(body)
+    assert fake_pem not in str(body)
+    assert any(e["type"] == "kubernetes_pem_key" for e in events)
+    # Never derive a hint from the decoded secret material.
+    assert all(e.get("hint") in (None, "***") for e in events if e["type"] == "kubernetes_pem_key")
+
+
+def test_kubeconfig_fields_without_a_pem_marker_are_scanned_normally():
+    """A short or non-base64 value under the same key name must not be
+    silently exempted either way - it still goes through ordinary scanning."""
+    body, _, events = redact({
+        "kubeconfig": {"users": [{"user": {"client-certificate-data": f"key {FAKE_OPENAI}"}}]},
+    })
+    assert FAKE_OPENAI not in str(body)
+    assert any(e["type"] == "openai_key" for e in events)
+
+
 def test_unknown_future_fields_are_still_scanned():
     """The walk is shape-agnostic on purpose: a field a provider ships tomorrow
     must not become a hole."""

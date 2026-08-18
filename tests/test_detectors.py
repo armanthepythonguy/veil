@@ -152,6 +152,43 @@ def test_card_is_found_regardless_of_trailing_punctuation(text):
     assert "credit_card" in types_in(text)
 
 
+def test_bare_9_digit_numbers_are_not_flagged_as_routing_numbers():
+    """REGRESSION: a keyword-free `aba_routing_bare` rule shipped briefly and
+    was removed - the ABA check is only a mod-10 checksum over 9 digits, so
+    ~1 in 10 *random* 9-digit numbers with a valid leading digit pass it by
+    chance. Bare 9-digit numbers are everywhere in real code (sequence ids,
+    zip+4, truncated hashes); an unkeyed rule here would cry wolf constantly."""
+    import random
+
+    from veil.checksums import aba_routing
+
+    random.seed(0)
+    trials = 2000
+    false_positive_shapes = [
+        f"{random.choice('0123')}{''.join(random.choice('0123456789') for _ in range(8))}"
+        for _ in range(trials)
+    ]
+    checksum_hits = sum(aba_routing(s) for s in false_positive_shapes)
+    assert checksum_hits > trials * 0.05, "sanity: the checksum really is this weak alone"
+
+    # None of those must reach the detector as a finding without "routing"/
+    # "aba"/"rtn" nearby - the keyword is what makes it safe to report.
+    for shape in false_positive_shapes:
+        if aba_routing(shape):
+            assert "aba_routing" not in types_in(f"sequence_id: {shape}")
+    assert "aba_routing" in types_in("routing number 021000021")
+
+
+def test_bare_15_digit_numbers_are_not_flagged_as_imei():
+    """REGRESSION: a keyword-free IMEI rule validated only by Luhn - the same
+    weak signal that let 14-digit timestamps pass as credit cards elsewhere
+    in this file. `transaction_ref 000000001000009` passes Luhn but is not a
+    phone's IMEI; the rule now requires the word "imei" nearby, same as
+    passport/MRN/driver's-licence numbers."""
+    assert "imei" not in types_in("transaction_ref 000000001000009 processed")
+    assert "imei" in types_in("IMEI: 490154203237518")
+
+
 def test_checksum_failure_suppresses_the_finding():
     """The whole point of validating: a near-miss must not be reported."""
     assert "credit_card" not in types_in("order 1234 5678 9012 3456")
@@ -195,6 +232,69 @@ def test_network_identifiers_are_opt_in():
     on = enabled_rules(enabled=["ipv4", "mac_address"])
     assert "ipv4" in {f.type for f in find_all("connect to 203.0.113.45", rules=on)}
     assert "ipv4" not in {f.type for f in find_all("bind 127.0.0.1 and 192.168.1.10", rules=on)}
+
+
+# --- new vendor prefix rules (veil-4) -----------------------------------------
+@pytest.mark.parametrize("value,expected", [
+    ("sk-mistral-AbCdEfGhIjKlMnOpQrStUvWx1234", "mistral_key"),
+    ("sk-together-AbCdEfGhIjKlMnOpQrStUvWx1234", "together_key"),
+    ("r8_1234567890123456789012345678901234567890abcd", "replicate_key"),
+    ("xai-123456789012345678901234567890123456", "xai_key"),
+    ("vercel_1234567890123456789012345678", "vercel_token"),
+    ("fo1_1234567890123456789012345678", "flyio_token"),
+    ("nfp_1234567890123456789012345678", "netlify_token"),
+    ("railway_1234567890123456789012345678", "railway_token"),
+    ("circleci_1234567890123456789012345678abcd", "circleci_token"),
+    ("bkua_1234567890123456789012345678901234abcd", "buildkite_token"),
+    ("tfc_1234567890123456789012345678", "terraform_cloud_token"),
+    ("atlasv1_1234567890123456789012345678abcd", "terraform_cloud_token"),
+    ("pul-1234567890123456789012345678901234", "pulumi_token"),
+    ("//registry.npmjs.org/:_authToken=npm_1234567890123456789012", "npm_auth_token"),
+    ("client-certificate-data: YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3ODkwQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY=", "kubernetes_token"),
+])
+def test_new_vendor_prefix_rules(value, expected):
+    assert expected in types_in(f"deploy with {value} now")
+
+
+@pytest.mark.parametrize("value", [
+    "sk-mistral-your_key_here_replace_me",
+    "sk-together-xxxxxxxxxxxxxxxxxxxxxxxx",
+    "vercel_xxxxxxxxxxxxxxxxxxxxxxxx",
+    "r8_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+])
+def test_new_vendor_placeholders_not_flagged(value):
+    assert not [f for f in find_all(f"key={value}") if f.type in ("mistral_key", "together_key", "vercel_token", "replicate_key")]
+
+
+def test_iac_broadened_cloud_rules():
+    # IaC/YAML without classic _KEY suffix — must still fire via broadened patterns
+    assert "aws_secret_key" in types_in('secretAccessKey: \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYz1234567890AB\"')
+    assert "aws_secret_key" not in types_in('secretAccessKey: \"enabled_for_staging\"')  # low entropy -> no
+    assert "azure_storage_key" in types_in('storageAccountKey: \"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3ODkwQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWV=\"')
+    assert "cloudflare_token" in types_in('cf_api_token: \"AbCdEfGhIjKlMnOpQrStUvWxYz1234567890AbCdEf\"')
+    assert "datadog_key" in types_in('datadog_token: \"abcdef1234567890abcdef1234567890\"')
+
+
+def test_pii_imei_and_routing_require_a_keyword():
+    """Neither IMEI nor a bank routing number is safe to report from digits
+    alone - see test_bare_15_digit_numbers_are_not_flagged_as_imei and
+    test_bare_9_digit_numbers_are_not_flagged_as_routing_numbers for why the
+    keyword-free variants of both were removed."""
+    assert "imei" in types_in("imei 490154203237518 end")
+    assert "imei" not in types_in("imei 490154203237519 end")  # bad Luhn
+    assert "imei" not in types_in("021000021")  # bare digits, no keyword
+    assert "aba_routing" not in types_in("021000021")  # bare digits, no keyword
+    assert "aba_routing" in types_in("routing number 021000021")
+    assert "aba_routing" not in types_in("routing number 021000022")  # bad checksum
+
+
+def test_us_itin_and_ein_validators():
+    assert "us_itin" in types_in("900-70-1234")
+    assert "us_itin" not in types_in("900-93-1234")  # 93 excluded group
+    assert "us_itin" not in types_in("900-00-1234")
+    assert "us_ein" in types_in("EIN: 12-3456789")
+    assert "us_ein" not in types_in("EIN: 07-3456789")  # invalid prefix
+    assert "us_ein" not in types_in("EIN: 00-1234567")
 
 
 # --- overlap resolution -------------------------------------------------------

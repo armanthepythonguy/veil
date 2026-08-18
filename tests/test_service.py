@@ -170,6 +170,77 @@ def test_task_scheduler_uninstall_when_missing(home):
     assert not result.ok
 
 
+# --- host/port validation + escaping (veil-5 M8) ---------------------------
+@pytest.mark.parametrize("bad_host", [
+    "<script>", "evil; rm", "host&", "a\"b", "a'b", "host`", "host$",
+    "host|", "host(", "host)", "host\\", "host with space", "",
+])
+def test_validate_host_port_rejects_injection_chars(bad_host):
+    with pytest.raises(ValueError, match="invalid host"):
+        svc._validate_host_port(bad_host, 8788)
+
+
+@pytest.mark.parametrize("good_host", [
+    "127.0.0.1", "0.0.0.0", "192.168.1.10", "localhost", "veil.internal", "::1", "[::1]",
+])
+def test_validate_host_port_accepts_normal_hosts(good_host):
+    # Should not raise
+    svc._validate_host_port(good_host, 8788)
+    svc._validate_host_port(good_host, 1)
+    svc._validate_host_port(good_host, 65535)
+
+
+def test_validate_host_port_rejects_bad_ports():
+    with pytest.raises(ValueError, match="invalid port"):
+        svc._validate_host_port("127.0.0.1", 0)
+    with pytest.raises(ValueError, match="invalid port"):
+        svc._validate_host_port("127.0.0.1", 70000)
+    with pytest.raises(ValueError, match="invalid port"):
+        svc._validate_host_port("127.0.0.1", "8788")  # type: ignore[arg-type]
+
+
+def test_plist_escapes_host_and_log_path(home, monkeypatch):
+    """Host/log_path interpolated into XML must be escaped, not raw."""
+    backend = svc.LaunchdService()
+    # Normal host still produces valid plist
+    plist = backend._plist("127.0.0.1", 8788)
+    assert "127.0.0.1" in plist
+    # A host that would break XML without escaping must be rejected, not rendered
+    with pytest.raises(ValueError):
+        backend._plist("<evil>", 8788)
+
+
+def test_run_returns_synthetic_result_on_timeout(monkeypatch):
+    import subprocess
+
+    def fake_run(cmd, capture_output=True, text=True, check=False, timeout=15.0):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(svc.subprocess, "run", fake_run)
+    result = svc._run(["echo", "hi"], timeout=0.01)
+    assert result.returncode == 124
+    assert "timed out" in result.stderr
+    assert "0.01" in result.stderr
+
+
+def test_run_uses_timeout_param(monkeypatch):
+    """_run must forward a timeout so a hung OS call cannot hang the CLI forever."""
+    import subprocess
+
+    seen = {}
+
+    def fake_run(cmd, capture_output=True, text=True, check=False, timeout=15.0):
+        seen["timeout"] = timeout
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(svc.subprocess, "run", fake_run)
+    svc._run(["echo", "hi"], timeout=7.5)
+    assert seen["timeout"] == 7.5
+    # default timeout is 15
+    svc._run(["echo", "hi"])
+    assert seen["timeout"] == 15.0
+
+
 # --- shared invariants -------------------------------------------------------
 @pytest.mark.parametrize("backend_cls", [svc.LaunchdService, svc.SystemdService, svc.TaskSchedulerService])
 def test_every_backend_exposes_a_logs_hint(backend_cls, home):

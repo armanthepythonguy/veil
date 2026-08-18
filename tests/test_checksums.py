@@ -89,3 +89,29 @@ def test_us_ssn_rules():
     assert not ck.us_ssn("900-90-4213")
     assert not ck.us_ssn("536-00-4213")
     assert not ck.us_ssn("536-90-0000")
+
+
+def test_us_itin_rules():
+    assert ck.us_itin("900-70-1234")
+    assert ck.us_itin("900-50-1234")
+    assert ck.us_itin("900-88-1234")
+    assert not ck.us_itin("900-93-1234")  # 93 excluded
+    assert not ck.us_itin("900-00-1234")
+    assert not ck.us_itin("900-70-0000")
+    assert not ck.us_itin("000-70-1234")
+
+
+def test_us_ein_rules():
+    assert ck.us_ein("12-3456789")
+    assert ck.us_ein("95-1234567")
+    assert not ck.us_ein("07-3456789")  # invalid prefix
+    assert not ck.us_ein("00-1234567")
+    assert not ck.us_ein("12-0000000")
+
+
+def test_imei_luhn():
+    assert ck.imei("490154203237518")
+    assert ck.imei("356938035643809")
+    assert not ck.imei("490154203237519")  # bad check digit
+    assert not ck.imei("49015420323751")   # too short (14)
+    assert not ck.imei("4901542032375188") # too long (16)

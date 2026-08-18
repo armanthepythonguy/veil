@@ -180,3 +180,71 @@ def test_corrupt_config_fails_loudly_instead_of_overwriting():
     path.write_text("{ this is not json")
     with pytest.raises(SystemExit):
         tool.apply(ROOT)
+
+
+# --- atomic-write / backup hardening (veil-5 M6) -----------------------------
+def test_write_is_atomic_via_tmp_and_replace(tmp_path, monkeypatch):
+    """_write_json / Codex writes must go through a temp file + os.replace so a crash mid-write never leaves a truncated config."""
+    import os
+    import pathlib
+
+    from veil.integrations import _write_json
+
+    calls = {}
+
+    orig_replace = os.replace
+
+    def fake_replace(src, dst):
+        calls["src"] = src
+        calls["dst"] = dst
+        assert pathlib.Path(src).parent == pathlib.Path(dst).parent, "tmp must be in same dir as target"
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fake_replace)
+
+    path = tmp_path / "atomic.json"
+    _write_json(path, {"a": 1})
+
+    assert calls, "os.replace was not called — write is not atomic"
+    assert pathlib.Path(calls["dst"]) == path
+    # tmp file must have been cleaned up (replaced away)
+    assert not pathlib.Path(calls["src"]).exists()
+    assert json.loads(path.read_text()) == {"a": 1}
+
+
+def test_backup_filenames_do_not_collide_on_rapid_successive_setups(tmp_path):
+    """Second-granularity suffixes collided when two `veil setup` ran in same second; uuid suffix must make them unique."""
+    from veil.integrations import _backup
+
+    p = tmp_path / "config.json"
+    p.write_text("{}")
+    b1 = _backup(p)
+    b2 = _backup(p)
+
+    assert b1 is not None and b2 is not None
+    assert b1 != b2, "two rapid backups got the same filename — suffix not high-resolution enough"
+    assert b1.exists() and b2.exists()
+    # backup must be a copy of the original at that moment
+    assert b1.read_text() == "{}" and b2.read_text() == "{}"
+
+
+def test_codex_atomic_write_uses_tmp_replace(tmp_path, monkeypatch):
+    """Codex TOML writer also must be atomic (was direct write_text)."""
+    import os
+
+    from veil.integrations import Codex, base_url_for
+
+    # Point Codex home to tmp_path via monkeypatched Path.home (fixture already does)
+    tool = Codex()
+    orig_replace = os.replace
+    replaced = []
+
+    def fake_replace(src, dst):
+        replaced.append((src, dst))
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fake_replace)
+    result = tool.apply(base_url_for("codex", ROOT))
+    assert result.changed
+    assert replaced, "Codex apply did not use os.replace (not atomic)"
+    assert result.path.read_text().count("[model_providers.veil]") == 1

@@ -38,6 +38,12 @@ def test_anthropic_headers_disambiguate_an_unknown_path(client, upstream):
     assert upstream.url.startswith("https://api.anthropic.com")
 
 
+def test_encoded_path_traversal_is_rejected(client, upstream):
+    r = client.post("/v1/%2e%2e/messages", json={"messages": []})
+    assert r.status_code == 400
+    assert upstream.body is None
+
+
 def test_query_string_is_preserved(client, upstream):
     client.get("/v1/models?limit=5")
     assert upstream.url.endswith("?limit=5")

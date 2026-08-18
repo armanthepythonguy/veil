@@ -563,6 +563,19 @@ on this codebase, they're too loose to sit in anyone's request path.
 - **Not a sandbox.** Veil sees what the tool sends it. A tool configured to
   bypass the proxy bypasses the proxy.
 - **Names and addresses need the semantic stage.** Regex will not find them.
+- **Keyword-gated PII.** `passport`, `drivers_license`, `swift_bic`, `date_of_birth`,
+  `medical_record_number`, `imei`, and `aba_routing` all require an adjacent
+  keyword (`Passport No:`, `DOB:`, `MRN:`, `IMEI:`, `routing number`, etc.). A
+  bare `X1234567` — or a bare 9-digit number, or a bare 15-digit number — in a
+  CSV dump with no header is indistinguishable from any other id of the same
+  shape. A keyword-free variant of both `aba_routing` and `imei` was tried and
+  removed: their checksums are only mod-10/Luhn, which ~1 in 10 *random*
+  numbers of the right length pass by chance, so an unkeyed rule would have
+  cried wolf on a meaningful fraction of ordinary numeric literals in any real
+  codebase (measured empirically — see `tests/test_detectors.py`). If your
+  threat model includes header-less CSV/JSON customer dumps, enable the
+  semantic NER stage (`VEIL_SEMANTIC=1`) or add a pre-processing column-header
+  check outside Veil.
 - **Redaction can confuse a model.** Asking an agent to "fix the regex that
   parses this email" when the email is masked will produce a worse answer. Use
   `[allow]` for values that must stay visible.
